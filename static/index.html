@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex">
+  <title>BTQ testnet faucet</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="window">
+    <header>
+      <p class="brand">BTQ <span>testnet faucet</span></p>
+      <div class="title-row">
+        <h1>Coins for miners</h1>
+        <p id="stock">Checking the wallet...</p>
+      </div>
+    </header>
+    <form id="claim" action="/claim" method="post" autocomplete="off">
+      <p class="lead" id="lead">Paste a testnet address that starts with tbtq.</p>
+      <label for="address">Testnet address</label>
+      <input id="address" name="address" required maxlength="120" spellcheck="false" autocapitalize="none" autocorrect="off" autocomplete="off" placeholder="tbtq1">
+      <details>
+        <summary>Shared connection</summary>
+        <label for="faucet-password">Faucet password</label>
+        <input id="faucet-password" name="password" type="password" autocomplete="off" maxlength="200">
+        <p class="hint">Use this only when the operator gave your group a password. It skips the limit on a shared connection. The address still waits between drips.</p>
+      </details>
+      <noscript>
+        <p class="hint">This browser needs JavaScript for the work check. You can also run claim.py from a terminal.</p>
+      </noscript>
+      <button type="submit" id="send">Send coins</button>
+      <p id="result" role="status" aria-live="polite"></p>
+    </form>
+    <section class="how">
+      <h2>Get an address</h2>
+      <pre>btq-cli -testnet getnewaddress
+btq-cli -testnet getnewdilithiumaddress</pre>
+      <p class="hint">Both print a tbtq address. A tdbt address is a legacy Dilithium address and cannot receive coins.</p>
+      <p class="hint">From a terminal, in this folder: <code>py -3 claim.py tbtq1...</code></p>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

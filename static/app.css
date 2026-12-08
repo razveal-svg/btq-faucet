@@ -1,0 +1,204 @@
+/* Developer-tool pay window for BTQ testnet miners.
+   ink #f4f7fb, paper #071019, field #05070c, line rgba(255,255,255,.14),
+   rail #2261f6, focus #35a4ea, button #102a6b.
+   One square window. No shadow, no radius, no remote fonts.
+   Monospace is only for addresses, commands, and transaction ids. */
+
+:root {
+  --ink: #f4f7fb;
+  --muted: #c5d0de;
+  --hint: #b7c5d6;
+  --paper: #071019;
+  --field: #05070c;
+  --line: rgba(255, 255, 255, 0.14);
+  --rail: #2261f6;
+  --focus: #35a4ea;
+  --button: #102a6b;
+  --button-hover: #17388f;
+  --ok: #c8f5d8;
+  --bad: #ffd2c4;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; }
+
+html { background: var(--field); }
+
+body {
+  margin: 0;
+  background: var(--field);
+  color: var(--ink);
+  font-family: "Segoe UI", "Avenir Next", "Helvetica Neue", sans-serif;
+  font-size: 17px;
+  line-height: 1.45;
+}
+
+.window {
+  max-width: 36rem;
+  margin: 6vh 0 4rem 7vw;
+  background: var(--paper);
+  border: 1px solid var(--line);
+  border-left: 6px solid var(--rail);
+}
+
+header,
+form,
+.how {
+  padding: 1.15rem 1.3rem 1.25rem;
+}
+
+form,
+.how {
+  border-top: 1px solid var(--line);
+}
+
+.brand {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.brand span {
+  color: var(--muted);
+  font-weight: 400;
+}
+
+.title-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 1rem;
+  margin-top: 0.35rem;
+}
+
+h1 {
+  margin: 0;
+  font-size: 1.7rem;
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: -0.02em;
+}
+
+h2 {
+  margin: 0 0 0.6rem;
+  font-size: 1.05rem;
+  font-weight: 600;
+}
+
+#stock {
+  margin: 0;
+  color: var(--muted);
+  text-align: right;
+}
+
+.lead {
+  margin: 0 0 0.2rem;
+  color: var(--muted);
+  max-width: 38em;
+}
+
+label {
+  display: block;
+  margin: 1rem 0 0.35rem;
+}
+
+input {
+  width: 100%;
+  margin: 0;
+  padding: 0.75rem 0.8rem;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 0;
+  background: var(--field);
+  color: var(--ink);
+  font-family: Consolas, "Cascadia Mono", "Segoe UI Mono", monospace;
+  font-size: 1rem;
+  line-height: 1.35;
+}
+
+details {
+  margin-top: 0.95rem;
+}
+
+summary {
+  cursor: pointer;
+  color: var(--muted);
+}
+
+.hint {
+  margin: 0.45rem 0 0;
+  color: var(--hint);
+}
+
+pre,
+code {
+  font-family: Consolas, "Cascadia Mono", "Segoe UI Mono", monospace;
+  font-size: 0.92rem;
+}
+
+pre {
+  margin: 0;
+  padding: 0.75rem 0.8rem;
+  background: var(--field);
+  color: var(--ink);
+  overflow-x: auto;
+  line-height: 1.5;
+}
+
+button {
+  width: 100%;
+  min-height: 3rem;
+  margin-top: 1.1rem;
+  padding: 0.75rem 1rem;
+  border: 0;
+  border-radius: 0;
+  background: var(--button);
+  color: var(--ink);
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+button:hover:enabled {
+  background: var(--button-hover);
+}
+
+button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+#result {
+  margin: 0.9rem 0 0.15rem;
+  min-height: 1.4rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+#result a {
+  color: var(--focus);
+}
+
+.ok { color: var(--ok); }
+.bad { color: var(--bad); }
+
+:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+
+@media (max-width: 700px) {
+  .window {
+    margin: 0;
+    min-height: 100vh;
+    border-right: 0;
+    border-top: 0;
+    border-bottom: 0;
+  }
+
+  .title-row {
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.35rem;
+  }
+
+  #stock { text-align: left; }
+}
