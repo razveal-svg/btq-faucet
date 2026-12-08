@@ -90,7 +90,6 @@ RPC_METHODS = {
     "walletpassphrase",
     "walletlock",
 }
-APP = None
 
 
 class ClaimError(Exception):
@@ -308,8 +307,17 @@ def parse_config(env: dict[str, str]) -> Config:
     explorer = env.get("FAUCET_EXPLORER", "").strip().rstrip("/")
     if explorer:
         explorer_parts = urlparse(explorer)
-        if explorer_parts.scheme != "https" or not explorer_parts.hostname or explorer_parts.username:
-            raise SystemExit("FAUCET_EXPLORER must be an https URL.")
+        origin = (
+            explorer_parts.scheme == "https"
+            and explorer_parts.hostname
+            and not explorer_parts.username
+            and not explorer_parts.password
+            and explorer_parts.path in ("", "/")
+            and not explorer_parts.query
+            and not explorer_parts.fragment
+        )
+        if not origin:
+            raise SystemExit("FAUCET_EXPLORER must be an https origin with no path or query.")
 
     db_raw = env.get("FAUCET_DB", "faucet.sqlite").strip() or "faucet.sqlite"
     db_path = Path(db_raw)
@@ -541,6 +549,16 @@ class Faucet:
 
     def issue_challenge(self, raw_address: str) -> dict:
         canonical = self.parse_address(raw_address)
+        now = int(time.time())
+        with self._db_lock:
+            self._prune(now)
+            try:
+                # Skip the connection limit here. A shared password may still be allowed to pay.
+                self._enforce_limits(canonical, "", now, "password")
+            except ClaimError:
+                if self._db.in_transaction:
+                    self._db.rollback()
+                raise
         expires = int(time.time()) + self.config.challenge_ttl
         bits = self.config.pow_bits
         ident = os.urandom(16).hex()
@@ -594,15 +612,17 @@ class Faucet:
             with self._db_lock:
                 self._prune(now)
                 try:
-                    failures = self._db.execute(
-                        "SELECT COUNT(*) FROM auth_failures WHERE ip_hash = ? AND failed_at > ?",
+                    failures, oldest = self._db.execute(
+                        "SELECT COUNT(*), MIN(failed_at) FROM auth_failures WHERE ip_hash = ? AND failed_at > ?",
                         (ip_hash, now - 3600),
-                    ).fetchone()[0]
+                    ).fetchone()
                     if failures >= self.config.auth_fail_limit:
+                        remaining = max(1, 3600 - (now - int(oldest)))
                         raise ClaimError(
                             429,
-                            "Too many password attempts from this connection. Try again in 1 hour.",
-                            3600,
+                            "Too many password attempts from this connection. "
+                            f"Try again in {human_wait(remaining)}.",
+                            remaining,
                         )
                     if not self._password_ok(password):
                         self._db.execute(
@@ -843,9 +863,10 @@ class Handler(BaseHTTPRequestHandler):
         logging.info("%s %s", line, status)
 
     def _app(self) -> Faucet:
-        if APP is None:
+        app = getattr(self.server, "app", None)
+        if not isinstance(app, Faucet):
             raise ClaimError(500, "The faucet could not complete that request.")
-        return APP
+        return app
 
     def _wants_json(self) -> bool:
         path = urlparse(self.path).path
@@ -917,14 +938,18 @@ class Handler(BaseHTTPRequestHandler):
         if not app.slots.acquire(blocking=False):
             self._fail(ClaimError(429, "The faucet is busy. Try again in a moment.", 2))
             self._holding = False
+            self._held_app = None
             return False
         self._holding = True
+        self._held_app = app
         return True
 
     def _release(self) -> None:
-        if getattr(self, "_holding", False) and APP is not None:
-            APP.slots.release()
-            self._holding = False
+        app = getattr(self, "_held_app", None)
+        if getattr(self, "_holding", False) and app is not None:
+            app.slots.release()
+        self._holding = False
+        self._held_app = None
 
     def _needs_slot(self, path: str) -> bool:
         if path in ("/", "/app.css", "/app.js", "/health"):
@@ -1063,11 +1088,11 @@ def main() -> None:
     load_env_file(ROOT / ".env")
     config = parse_config(os.environ)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    global APP
-    APP = Faucet(config)
+    app = Faucet(config)
     if config.bind not in ("127.0.0.1", "::1", "localhost"):
         logging.warning("faucet is bound to %s; terminate TLS in front of it", config.bind)
     server = ThreadingHTTPServer((config.bind, config.port), Handler)
+    server.app = app
     server.daemon_threads = True
     logging.info("BTQ faucet on http://%s:%s paying %s on %s", config.bind, config.port, config.hrp, config.chain)
     try:
@@ -1076,7 +1101,7 @@ def main() -> None:
         logging.info("stopping")
     finally:
         server.server_close()
-        APP.close()
+        app.close()
 
 
 if __name__ == "__main__":

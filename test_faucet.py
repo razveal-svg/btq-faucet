@@ -34,6 +34,10 @@ class ReuseServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
 
+    def __init__(self, server_address, request_handler, app=None):
+        self.app = app
+        super().__init__(server_address, request_handler)
+
 
 class FakeRpc(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
@@ -107,6 +111,26 @@ def witness(hrp: str, version: int, size: int, fill: int = 1) -> str:
     return bech32.encode_witness(hrp, version, bytes([fill]) * size)
 
 
+class OddJson(BaseHTTPRequestHandler):
+    def log_message(self, fmt, *args):
+        return
+
+    def do_GET(self):
+        self._reply(b"[]")
+
+    def do_POST(self):
+        length = int(self.headers.get("Content-Length", "0") or "0")
+        self.rfile.read(length)
+        self._reply(b"null")
+
+    def _reply(self, body: bytes) -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 class FaucetTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -120,8 +144,7 @@ class FaucetTests(unittest.TestCase):
         self.rpc_thread.start()
         self.rpc_url = f"http://127.0.0.1:{self.rpc.server_address[1]}"
         self.app = faucet.Faucet(self.config())
-        faucet.APP = self.app
-        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler)
+        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler, self.app)
         self.http_thread = threading.Thread(target=self.http.serve_forever, daemon=True)
         self.http_thread.start()
         self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
@@ -135,7 +158,6 @@ class FaucetTests(unittest.TestCase):
         self.rpc.server_close()
         self.app.close()
         self.tmp.cleanup()
-        faucet.APP = None
 
     def config(self, **extra):
         env = {
@@ -166,8 +188,7 @@ class FaucetTests(unittest.TestCase):
         self.http.shutdown()
         self.http.server_close()
         self.app = faucet.Faucet(self.config(**extra))
-        faucet.APP = self.app
-        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler)
+        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler, self.app)
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
 
@@ -258,7 +279,9 @@ class FaucetTests(unittest.TestCase):
         self.assertTrue(payload["address"].startswith("tbtq1"))
         self.assertEqual(self.rpc.sent, [[payload["address"], "0.10000000"]])
         self.assertTrue(all(path == "/wallet/faucet" for path, method, _params in self.rpc.calls if method == "sendtoaddress"))
-        again, text, _hdrs = self.claim_pow(self.address)
+        request = urllib.request.Request(self.url + "/api/challenge?address=" + urllib.parse.quote(self.address))
+        again, body, _hdrs = self.open(request)
+        text = body.decode("utf-8")
         self.assertEqual(again, 429, text)
         self.assertIn("already received", text)
         self.assertEqual(len(self.rpc.sent), 1)
@@ -276,14 +299,7 @@ class FaucetTests(unittest.TestCase):
         self.assertEqual(len(self.rpc.sent), 1)
 
     def test_password_skips_connection_limit(self):
-        self.app.close()
-        self.http.shutdown()
-        self.http.server_close()
-        self.app = faucet.Faucet(self.config(FAUCET_IP_LIMIT="1"))
-        faucet.APP = self.app
-        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
+        self.restart(FAUCET_IP_LIMIT="1")
         first, _body, _hdrs = self.claim_pow(self.address)
         self.assertEqual(first, 200)
         blocked, text, _hdrs = self.claim_pow(self.other)
@@ -302,14 +318,7 @@ class FaucetTests(unittest.TestCase):
         status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "not-the-password"})
         self.assertEqual(status, 401, body)
         self.assertNotIn("faucet-test-password", body)
-        self.app.close()
-        self.http.shutdown()
-        self.http.server_close()
-        self.app = faucet.Faucet(self.config(BTQ_RPC_PASSWORD="wrong-password-value"))
-        faucet.APP = self.app
-        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler)
-        threading.Thread(target=self.http.serve_forever, daemon=True).start()
-        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
+        self.restart(BTQ_RPC_PASSWORD="wrong-password-value")
         status, body, _hdrs = self.claim_pow(self.other)
         self.assertEqual(status, 503, body)
         self.assertNotIn("wrong-password-value", body)
@@ -463,6 +472,12 @@ class FaucetTests(unittest.TestCase):
         self.assertEqual(status, 429, body)
         self.assertIn("password attempts", body)
         self.assertFalse(self.app._db.in_transaction)
+        self.app._db.execute("UPDATE auth_failures SET failed_at = ?", (int(time.time()) - 3500,))
+        self.app._db.commit()
+        status, body, hdrs = self.post("/api/claim", {"address": self.other, "password": "lab-password-1"})
+        self.assertEqual(status, 429, body)
+        self.assertLess(int(hdrs["Retry-After"]), 200)
+        self.assertGreater(int(hdrs["Retry-After"]), 1)
 
     def test_unknown_send_keeps_the_address_on_hold(self):
         self.rpc.mode = "drop-send"
@@ -475,17 +490,20 @@ class FaucetTests(unittest.TestCase):
         self.assertEqual(pending, 1)
         self.rpc.mode = "ok"
         self.rpc.balance = 25
-        status, body, _hdrs = self.claim_pow(self.address)
-        self.assertEqual(status, 429, body)
+        request = urllib.request.Request(self.url + "/api/challenge?address=" + urllib.parse.quote(self.address))
+        status, body, _hdrs = self.open(request)
+        self.assertEqual(status, 429, body.decode("utf-8"))
         self.assertEqual(len(self.rpc.sent), 1)
 
     def test_hourly_cap_blocks_a_second_address(self):
         self.restart(FAUCET_GLOBAL_HOURLY="1")
         first, _body, _hdrs = self.claim_pow(self.address)
         self.assertEqual(first, 200)
-        second, body, _hdrs = self.claim_pow(self.other)
-        self.assertEqual(second, 429, body)
-        self.assertIn("this hour", body)
+        request = urllib.request.Request(self.url + "/api/challenge?address=" + urllib.parse.quote(self.other))
+        second, body, _hdrs = self.open(request)
+        text = body.decode("utf-8")
+        self.assertEqual(second, 429, text)
+        self.assertIn("this hour", text)
         self.assertEqual(len(self.rpc.sent), 1)
 
     def test_wallet_unlocks_and_locks_again(self):
@@ -631,6 +649,74 @@ class FaucetTests(unittest.TestCase):
         self.assertIn(TXID, printed)
         self.assertIn("0.02000000", printed)
 
+    def test_two_faucets_keep_their_own_server(self):
+        other = faucet.Faucet(
+            self.config(FAUCET_DB=str(Path(self.tmp.name) / "other.sqlite"), FAUCET_PASSWORD="")
+        )
+        http2 = ReuseServer(("127.0.0.1", 0), faucet.Handler, other)
+        threading.Thread(target=http2.serve_forever, daemon=True).start()
+        try:
+            status, body, _hdrs = self.open(
+                urllib.request.Request(f"http://127.0.0.1:{http2.server_address[1]}/api/status")
+            )
+            self.assertEqual(status, 200, body)
+            self.assertFalse(json.loads(body)["password_enabled"])
+            status, body, _hdrs = self.open(urllib.request.Request(self.url + "/api/status"))
+            self.assertTrue(json.loads(body)["password_enabled"])
+        finally:
+            http2.shutdown()
+            http2.server_close()
+            other.close()
+
+    def test_claim_cli_reads_password_from_the_environment(self):
+        saved = os.environ.get("FAUCET_PASSWORD")
+        os.environ["FAUCET_PASSWORD"] = "lab-password-1"
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["claim.py", "--faucet", self.url, "--amount", "0.02", self.address]
+        sys.stdout = io.StringIO()
+        try:
+            claim.main()
+            printed = sys.stdout.getvalue()
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+            if saved is None:
+                os.environ.pop("FAUCET_PASSWORD", None)
+            else:
+                os.environ["FAUCET_PASSWORD"] = saved
+        self.assertIn(TXID, printed)
+
+    def test_claim_rejects_a_non_http_faucet_and_odd_json(self):
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["claim.py", "--faucet", "file:///etc/passwd", "tbtq1example"]
+        sys.stdout = io.StringIO()
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                claim.main()
+            self.assertIn("http", str(caught.exception).lower())
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        server = ReuseServer(("127.0.0.1", 0), OddJson)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            base = f"http://127.0.0.1:{server.server_address[1]}"
+            for extra in ([], ["--password", "lab-password-1"]):
+                sys.argv = ["claim.py", "--faucet", base, *extra, "tbtq1example"]
+                sys.stdout = io.StringIO()
+                try:
+                    with self.assertRaises(SystemExit):
+                        claim.main()
+                    self.assertIn("unexpected", sys.stdout.getvalue())
+                finally:
+                    sys.argv = argv
+                    sys.stdout = stdout
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 class FaucetUnitTests(unittest.TestCase):
     def test_env_file_unwraps_one_pair_of_quotes(self):
@@ -684,6 +770,32 @@ class FaucetUnitTests(unittest.TestCase):
         self.assertEqual(faucet.request_ip("127.0.0.1", "not-an-ip", True), "127.0.0.1")
         self.assertEqual(faucet.request_ip("127.0.0.1", "", True), "127.0.0.1")
         self.assertEqual(faucet.request_ip("", None, False), "unknown")
+
+    def test_explorer_must_be_an_origin(self):
+        base = {
+            "FAUCET_SECRET": "s" * 32,
+            "BTQ_RPC_USER": "faucet",
+            "BTQ_RPC_PASSWORD": "faucet-test-password",
+        }
+        with self.assertRaises(SystemExit) as caught:
+            faucet.parse_config({**base, "FAUCET_EXPLORER": "https://explorer.example/path?a=1"})
+        self.assertIn("origin", str(caught.exception))
+        config = faucet.parse_config({**base, "FAUCET_EXPLORER": "https://explorer.example"})
+        self.assertEqual(config.explorer, "https://explorer.example")
+
+    def test_claim_exchange_reports_a_timeout(self):
+        original = urllib.request.urlopen
+
+        def boom(*_args, **_kwargs):
+            raise TimeoutError("timed out")
+
+        urllib.request.urlopen = boom
+        try:
+            with self.assertRaises(SystemExit) as caught:
+                claim.exchange("http://127.0.0.1:9/health", "GET")
+            self.assertIn("did not respond", str(caught.exception))
+        finally:
+            urllib.request.urlopen = original
 
     def test_wait_text_keeps_short_cooldowns(self):
         self.assertEqual(faucet.human_wait(300), "5 minutes")

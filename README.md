@@ -72,6 +72,8 @@ Set `FAUCET_PASSWORD` (12 characters or more) when several miners share one conn
 py -3 claim.py --password "the-shared-password" tbtq1...
 ```
 
+Set `FAUCET_PASSWORD` in the environment and leave `--password` off when you do not want the password in shell history or the process list.
+
 The password skips the connection limit. It does not skip the per-address wait or the hourly cap.
 
 `contrib/signet/getcoins.py` can post here when that password is set. It does not solve the work check itself:
