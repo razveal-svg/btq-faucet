@@ -112,3 +112,24 @@ The faucet stores a keyed hash of the client connection, not the raw IP. The cla
 ```
 py -3 -m unittest test_faucet.py
 ```
+
+## CI and releases
+
+GitHub Actions runs the unit tests against a local mock wallet RPC on Linux
+(Python 3.10 and 3.12) and Windows (Python 3.12). It also runs Ruff, checks
+the browser JavaScript syntax, and validates the workflow files with
+`actionlint`. CodeQL analyzes Python and JavaScript on changes to `main`
+and pull requests targeting it.
+
+To publish a release, tag a commit already on `main` and push the tag:
+
+```bash
+git tag -a v1.2.3 -m "Release v1.2.3"
+git push origin refs/tags/v1.2.3
+```
+
+After CI passes for the tag, GitHub Actions publishes a ZIP with the faucet
+runtime files and a SHA-256 checksum. Download both files and verify them
+with `sha256sum -c btq-faucet-v1.2.3.zip.sha256`. Extract the ZIP on the
+machine that runs the testnet wallet and follow the setup above. Deployment
+to the wallet host is a separate manual step.
