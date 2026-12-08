@@ -3,9 +3,17 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
+import io
 import json
+import os
+import socket
+import sqlite3
+import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -76,6 +84,16 @@ class FakeRpc(BaseHTTPRequestHandler):
             return
         if method == "sendtoaddress":
             self.server.sent.append(body.get("params"))
+            if self.server.mode == "drop-send":
+                self.close_connection = True
+                try:
+                    self.connection.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+                return
+            if self.server.mode == "send-fail":
+                self._send(200, {"result": None, "error": {"code": -6, "message": "funds"}, "id": "faucet"})
+                return
             self._send(200, {"result": TXID, "error": None, "id": "faucet"})
             return
         if method in ("walletpassphrase", "walletlock"):
@@ -143,6 +161,16 @@ class FaucetTests(unittest.TestCase):
         env.update(extra)
         return faucet.parse_config(env)
 
+    def restart(self, **extra):
+        self.app.close()
+        self.http.shutdown()
+        self.http.server_close()
+        self.app = faucet.Faucet(self.config(**extra))
+        faucet.APP = self.app
+        self.http = ReuseServer(("127.0.0.1", 0), faucet.Handler)
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.url = f"http://127.0.0.1:{self.http.server_address[1]}"
+
     def open(self, request):
         try:
             with urllib.request.urlopen(request, timeout=15) as response:
@@ -169,6 +197,20 @@ class FaucetTests(unittest.TestCase):
             request.add_header(key, value)
         status, body, hdrs = self.open(request)
         return status, body.decode("utf-8"), hdrs
+
+    def raw(self, payload: bytes):
+        with socket.create_connection(("127.0.0.1", self.http.server_address[1]), timeout=5) as sock:
+            sock.sendall(payload)
+            chunks = []
+            while True:
+                piece = sock.recv(4096)
+                if not piece:
+                    break
+                chunks.append(piece)
+        blob = b"".join(chunks)
+        head, _, body = blob.partition(b"\r\n\r\n")
+        status = int(head.split()[1])
+        return status, body, head.decode("latin-1")
 
     def prove(self, address):
         request = urllib.request.Request(self.url + "/api/challenge?address=" + urllib.parse.quote(address))
@@ -225,8 +267,12 @@ class FaucetTests(unittest.TestCase):
         token, nonce = self.prove(self.address)
         first, _body, _hdrs = self.post("/api/claim", {"address": self.address, "token": token, "nonce": nonce})
         self.assertEqual(first, 200)
-        second, body, _hdrs = self.post("/api/claim", {"address": self.other, "token": token, "nonce": nonce})
-        self.assertEqual(second, 400, body)
+        wrong, body, _hdrs = self.post("/api/claim", {"address": self.other, "token": token, "nonce": nonce})
+        self.assertEqual(wrong, 400, body)
+        self.assertIn("not valid", body)
+        replay, body, _hdrs = self.post("/api/claim", {"address": self.address, "token": token, "nonce": nonce})
+        self.assertEqual(replay, 400, body)
+        self.assertIn("already used", body)
         self.assertEqual(len(self.rpc.sent), 1)
 
     def test_password_skips_connection_limit(self):
@@ -256,9 +302,6 @@ class FaucetTests(unittest.TestCase):
         status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "not-the-password"})
         self.assertEqual(status, 401, body)
         self.assertNotIn("faucet-test-password", body)
-        self.rpc.mode = "auth-break"
-        # Force a 401 from the node by changing the expected password check: send a claim
-        # after pointing the app at a user the fake rejects.
         self.app.close()
         self.http.shutdown()
         self.http.server_close()
@@ -327,7 +370,343 @@ class FaucetTests(unittest.TestCase):
         self.assertEqual(payload["network"], "test")
         self.assertEqual(payload["hrp"], "tbtq")
         self.assertEqual(Decimal(payload["balance"]), Decimal("25"))
+        self.assertTrue(payload["password_enabled"])
         self.assertNotIn("rpc", json.dumps(payload).lower())
+
+    def test_status_is_cached_until_a_payment(self):
+        self.rpc.calls.clear()
+        first, body, _hdrs = self.open(urllib.request.Request(self.url + "/api/status"))
+        second, _body, _hdrs = self.open(urllib.request.Request(self.url + "/api/status"))
+        self.assertEqual(first, 200, body)
+        self.assertEqual(second, 200)
+        info = [call for call in self.rpc.calls if call[1] == "getblockchaininfo"]
+        self.assertEqual(len(info), 1)
+        self.claim_pow(self.address)
+        self.rpc.calls.clear()
+        self.open(urllib.request.Request(self.url + "/api/status"))
+        info = [call for call in self.rpc.calls if call[1] == "getblockchaininfo"]
+        self.assertEqual(len(info), 1)
+
+    def test_static_and_health_stay_up_when_claims_are_busy(self):
+        held = 0
+        try:
+            while self.app.slots.acquire(blocking=False):
+                held += 1
+            self.assertGreaterEqual(held, 32)
+            page, _body, _hdrs = self.open(urllib.request.Request(self.url + "/"))
+            health, health_body, _hdrs = self.open(urllib.request.Request(self.url + "/health"))
+            self.assertEqual(page, 200)
+            self.assertEqual(health, 200, health_body)
+            status, body, hdrs = self.post("/api/claim", {"address": self.address, "password": "lab-password-1"})
+            self.assertEqual(status, 429, body)
+            self.assertIn("application/json", hdrs["Content-Type"])
+            self.assertIn("busy", json.loads(body)["error"])
+        finally:
+            for _ in range(held):
+                self.app.slots.release()
+
+    def test_oversized_and_odd_requests_are_400(self):
+        huge = urllib.request.Request(self.url + "/api/claim", data=b"x" * 5000, method="POST")
+        huge.add_header("Content-Type", "application/json")
+        huge.add_header("Accept", "application/json")
+        status, body, hdrs = self.open(huge)
+        self.assertEqual(status, 413, body)
+        self.assertIn("application/json", hdrs["Content-Type"])
+        self.assertIn("error", json.loads(body))
+        query = "&".join(f"f{i}=1" for i in range(6))
+        status, body, hdrs = self.open(urllib.request.Request(self.url + "/api/challenge?" + query))
+        text = body.decode("utf-8")
+        self.assertEqual(status, 400, text)
+        self.assertIn("too many fields", text)
+        self.assertIn("application/json", hdrs["Content-Type"])
+        fields = {f"f{index}": "1" for index in range(13)}
+        status, body, _hdrs = self.post("/api/claim", fields, form=True)
+        self.assertEqual(status, 400, body)
+        self.assertIn("too many fields", body)
+        raw = (
+            b"POST /api/claim HTTP/1.1\r\nHost: localhost\r\n"
+            b"Content-Type: application/json\r\nAccept: application/json\r\n"
+            b"Content-Length: \xb2\r\nConnection: close\r\n\r\n"
+        )
+        status, body, head = self.raw(raw)
+        self.assertEqual(status, 400, body)
+        self.assertIn("application/json", head)
+        self.assertNotIn(b"Traceback", body)
+        for amount in ("1e25", "NaN", "Infinity", "-Infinity"):
+            status, body, _hdrs = self.post("/api/claim", {"address": self.address, "amount": amount})
+            self.assertEqual(status, 400, body)
+            self.assertIn("Amount", body)
+
+    def test_head_health_and_rejected_method_keep_security_headers(self):
+        status, body, hdrs = self.open(urllib.request.Request(self.url + "/health", method="HEAD"))
+        self.assertEqual(status, 200)
+        self.assertEqual(body, b"")
+        self.assertIn("default-src 'none'", hdrs["Content-Security-Policy"])
+        self.assertEqual(hdrs["X-Content-Type-Options"], "nosniff")
+        status, body, hdrs = self.open(urllib.request.Request(self.url + "/health", method="DELETE"))
+        self.assertEqual(status, 501, body)
+        self.assertIn("default-src 'none'", hdrs["Content-Security-Policy"])
+        self.assertEqual(hdrs["X-Content-Type-Options"], "nosniff")
+        self.assertNotIn(b"<html", body.lower())
+
+    def test_sqlite_is_not_left_in_a_transaction(self):
+        status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "lab-password-1"})
+        self.assertEqual(status, 200, body)
+        self.assertFalse(self.app._db.in_transaction)
+        status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "lab-password-1"})
+        self.assertEqual(status, 429, body)
+        self.assertFalse(self.app._db.in_transaction)
+        for _ in range(8):
+            status, _body, _hdrs = self.post("/api/claim", {"address": self.other, "password": "wrong-password"})
+            self.assertEqual(status, 401)
+        status, body, _hdrs = self.post("/api/claim", {"address": self.other, "password": "lab-password-1"})
+        self.assertEqual(status, 429, body)
+        self.assertIn("password attempts", body)
+        self.assertFalse(self.app._db.in_transaction)
+
+    def test_unknown_send_keeps_the_address_on_hold(self):
+        self.rpc.mode = "drop-send"
+        status, body, _hdrs = self.claim_pow(self.address)
+        self.assertEqual(status, 503, body)
+        self.assertIn("did not confirm", body)
+        pending = self.app._db.execute(
+            "SELECT COUNT(*) FROM claims WHERE txid IS NULL",
+        ).fetchone()[0]
+        self.assertEqual(pending, 1)
+        self.rpc.mode = "ok"
+        self.rpc.balance = 25
+        status, body, _hdrs = self.claim_pow(self.address)
+        self.assertEqual(status, 429, body)
+        self.assertEqual(len(self.rpc.sent), 1)
+
+    def test_hourly_cap_blocks_a_second_address(self):
+        self.restart(FAUCET_GLOBAL_HOURLY="1")
+        first, _body, _hdrs = self.claim_pow(self.address)
+        self.assertEqual(first, 200)
+        second, body, _hdrs = self.claim_pow(self.other)
+        self.assertEqual(second, 429, body)
+        self.assertIn("this hour", body)
+        self.assertEqual(len(self.rpc.sent), 1)
+
+    def test_wallet_unlocks_and_locks_again(self):
+        self.restart(BTQ_WALLET_PASSPHRASE="wallet-secret-pass")
+        self.rpc.wallet_calls.clear()
+        status, body, _hdrs = self.claim_pow(self.address)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(self.rpc.wallet_calls, ["walletpassphrase", "walletlock"])
+        self.rpc.mode = "send-fail"
+        self.rpc.wallet_calls.clear()
+        status, body, _hdrs = self.claim_pow(self.other)
+        self.assertEqual(status, 503, body)
+        self.assertEqual(self.rpc.wallet_calls, ["walletpassphrase", "walletlock"])
+        left = self.app._db.execute("SELECT COUNT(*) FROM claims WHERE txid IS NULL").fetchone()[0]
+        self.assertEqual(left, 0)
+
+    def test_cookie_file_authenticates_the_node(self):
+        cookie = Path(self.tmp.name) / ".cookie"
+        cookie.write_text("faucet:faucet-test-password\n", encoding="utf-8")
+        self.restart(BTQ_RPC_USER="", BTQ_RPC_PASSWORD="", BTQ_RPC_COOKIE=str(cookie))
+        status, body, _hdrs = self.claim_pow(self.address)
+        self.assertEqual(status, 200, body)
+        missing = Path(self.tmp.name) / "missing.cookie"
+        self.restart(BTQ_RPC_USER="", BTQ_RPC_PASSWORD="", BTQ_RPC_COOKIE=str(missing))
+        with self.assertLogs(level="WARNING") as logs:
+            status, body, _hdrs = self.claim_pow(self.other)
+        self.assertEqual(status, 503, body)
+        self.assertTrue(any("cookie unreadable" in line for line in logs.output))
+        cookie.write_text("not-a-cookie", encoding="utf-8")
+        self.restart(BTQ_RPC_USER="", BTQ_RPC_PASSWORD="", BTQ_RPC_COOKIE=str(cookie))
+        self.rpc.sent.clear()
+        status, body, _hdrs = self.claim_pow(self.other)
+        self.assertEqual(status, 503, body)
+        self.assertEqual(self.rpc.sent, [])
+
+    def test_proxy_header_is_limited_by_ipv6_prefix(self):
+        self.restart(FAUCET_TRUST_PROXY="1", FAUCET_IP_LIMIT="1")
+        third = witness("tbtq", 0, 20, 4)
+        fourth = witness("tbtq", 0, 20, 5)
+        fifth = witness("tbtq", 0, 20, 6)
+
+        def pay(address, header):
+            token, nonce = self.prove(address)
+            return self.post(
+                "/api/claim",
+                {"address": address, "token": token, "nonce": nonce},
+                headers={"X-Real-IP": header},
+            )
+
+        status, body, _hdrs = pay(self.address, "2001:db8:1:2::1")
+        self.assertEqual(status, 200, body)
+        status, body, _hdrs = pay(self.other, "2001:db8:1:2::abcd")
+        self.assertEqual(status, 429, body)
+        status, body, _hdrs = pay(third, "2001:db8:9:9::1")
+        self.assertEqual(status, 200, body)
+        status, body, _hdrs = pay(fourth, "not-an-ip")
+        self.assertEqual(status, 200, body)
+        status, body, _hdrs = pay(fifth, "also-bad")
+        self.assertEqual(status, 429, body)
+
+    def test_simultaneous_claims_pay_once(self):
+        barrier = threading.Barrier(2)
+        results = []
+
+        def run():
+            barrier.wait()
+            results.append(self.post("/api/claim", {"address": self.address, "password": "lab-password-1"}))
+
+        threads = [threading.Thread(target=run) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+        codes = sorted(item[0] for item in results)
+        self.assertEqual(codes, [200, 429])
+        self.assertEqual(len(self.rpc.sent), 1)
+
+    def test_bad_witness_encoding_is_rejected(self):
+        cases = [
+            (0, 20, "bech32m"),
+            (1, 32, "bech32"),
+            (2, 20, "bech32m"),
+            (3, 32, "bech32m"),
+        ]
+        before = len(self.rpc.calls)
+        for version, size, encoding in cases:
+            payload = bech32.convertbits([7] * size, 8, 5, True)
+            address = bech32.encode("tbtq", [version] + payload, encoding)
+            status, body, _hdrs = self.post("/api/claim", {"address": address, "token": "x", "nonce": "1"})
+            self.assertEqual(status, 400, body)
+        self.assertEqual(len(self.rpc.calls), before)
+
+    def test_expired_challenge_and_bad_nonce(self):
+        token, _nonce = self.prove(self.address)
+        bad = "0"
+        while faucet.leading_zero_bits(hashlib.sha256(f"{token}:{bad}".encode("ascii")).digest()) >= 12:
+            bad = str(int(bad) + 1)
+        status, body, _hdrs = self.post("/api/claim", {"address": self.address, "token": token, "nonce": bad})
+        self.assertEqual(status, 400, body)
+        self.assertIn("not valid", body)
+        expires = int(time.time()) - 30
+        ident = "ab" * 16
+        signature = hmac.new(
+            b"s" * 32,
+            f"{self.address}|{expires}|12|{ident}".encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+        expired = f"{expires}.12.{ident}.{signature}"
+        status, body, _hdrs = self.post("/api/claim", {"address": self.address, "token": expired, "nonce": "1"})
+        self.assertEqual(status, 400, body)
+        self.assertIn("expired", body)
+
+    def test_password_is_refused_when_the_faucet_has_none(self):
+        self.restart(FAUCET_PASSWORD="")
+        status, body, _hdrs = self.open(urllib.request.Request(self.url + "/api/status"))
+        payload = json.loads(body)
+        self.assertEqual(status, 200)
+        self.assertFalse(payload["password_enabled"])
+        status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "lab-password-1"})
+        self.assertEqual(status, 400, body)
+        self.assertIn("does not use a shared password", body)
+
+    def test_send_lock_timeout_is_busy(self):
+        self.assertTrue(self.app._send_lock.acquire(timeout=1))
+        try:
+            status, body, _hdrs = self.post("/api/claim", {"address": self.address, "password": "lab-password-1"})
+            self.assertEqual(status, 429, body)
+            self.assertIn("busy", body)
+        finally:
+            self.app._send_lock.release()
+
+    def test_claim_cli_pays(self):
+        argv = sys.argv
+        stdout = sys.stdout
+        sys.argv = ["claim.py", "--faucet", self.url, "--password", "lab-password-1", "--amount", "0.02", self.other]
+        sys.stdout = io.StringIO()
+        try:
+            claim.main()
+            printed = sys.stdout.getvalue()
+        finally:
+            sys.argv = argv
+            sys.stdout = stdout
+        self.assertIn(TXID, printed)
+        self.assertIn("0.02000000", printed)
+
+
+class FaucetUnitTests(unittest.TestCase):
+    def test_env_file_unwraps_one_pair_of_quotes(self):
+        keys = ["FAUCET_PASSWORD", "BTQ_RPC_PASSWORD", "FAUCET_SECRET", "BTQ_WALLET_PASSPHRASE"]
+        saved = {key: os.environ.get(key) for key in keys}
+        for key in keys:
+            os.environ.pop(key, None)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / ".env"
+                path.write_text(
+                    "FAUCET_PASSWORD=\"pass'\"\n"
+                    "BTQ_RPC_PASSWORD=abc'\n"
+                    "FAUCET_SECRET=\" spaced \"\n"
+                    "BTQ_WALLET_PASSPHRASE='pass\"'\n",
+                    encoding="utf-8",
+                )
+                faucet.load_env_file(path)
+                self.assertEqual(os.environ["FAUCET_PASSWORD"], "pass'")
+                self.assertEqual(os.environ["BTQ_RPC_PASSWORD"], "abc'")
+                self.assertEqual(os.environ["FAUCET_SECRET"], " spaced ")
+                self.assertEqual(os.environ["BTQ_WALLET_PASSPHRASE"], 'pass"')
+                os.environ["FAUCET_PASSWORD"] = "from-process"
+                path.write_text('FAUCET_PASSWORD="from-file"\n', encoding="utf-8")
+                faucet.load_env_file(path)
+                self.assertEqual(os.environ["FAUCET_PASSWORD"], "from-process")
+        finally:
+            for key, value in saved.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_amounts_reject_non_finite_values(self):
+        for raw in ("1e25", "NaN", "Infinity", "-Infinity"):
+            with self.assertRaises(faucet.ClaimError) as caught:
+                faucet.parse_amount(raw, Decimal("0.1"), Decimal("0.001"), Decimal("0.1"))
+            self.assertEqual(caught.exception.status, 400)
+        with self.assertRaises(SystemExit):
+            faucet._amount({"FAUCET_AMOUNT": "1e25"}, "FAUCET_AMOUNT", "0.1")
+
+    def test_client_network_buckets(self):
+        left = faucet.client_network("2001:db8:1:2::1")
+        right = faucet.client_network("2001:db8:1:2:ffff::abcd")
+        other = faucet.client_network("2001:db8:1:3::1")
+        self.assertEqual(left, right)
+        self.assertNotEqual(left, other)
+        self.assertEqual(faucet.client_network("192.0.2.10"), "192.0.2.10")
+        self.assertEqual(faucet.client_network("::ffff:192.0.2.10"), "192.0.2.10")
+        self.assertEqual(faucet.request_ip("8.8.8.8", "203.0.113.5", True), "8.8.8.8")
+        self.assertEqual(faucet.request_ip("127.0.0.1", "not-an-ip", True), "127.0.0.1")
+        self.assertEqual(faucet.request_ip("127.0.0.1", "", True), "127.0.0.1")
+        self.assertEqual(faucet.request_ip("", None, False), "unknown")
+
+    def test_wait_text_keeps_short_cooldowns(self):
+        self.assertEqual(faucet.human_wait(300), "5 minutes")
+        self.assertEqual(faucet.human_wait(60), "1 minute")
+        self.assertEqual(faucet.human_wait(3600), "1 hour")
+
+    def test_limit_queries_use_indexes(self):
+        db = sqlite3.connect(":memory:")
+        db.executescript(faucet.SCHEMA)
+        queries = [
+            "SELECT COUNT(*) FROM claims WHERE created_at > 100",
+            "DELETE FROM claims WHERE created_at < 100",
+            "DELETE FROM used_challenges WHERE used_at < 100",
+            "SELECT COUNT(*) FROM auth_failures WHERE ip_hash = 'a' AND failed_at > 100",
+            "DELETE FROM auth_failures WHERE failed_at < 100",
+        ]
+        try:
+            for sql in queries:
+                plan = " ".join(str(item) for row in db.execute("EXPLAIN QUERY PLAN " + sql) for item in row)
+                self.assertIn("INDEX", plan, plan)
+                self.assertNotIn("SCAN", plan, plan)
+        finally:
+            db.close()
 
 
 if __name__ == "__main__":

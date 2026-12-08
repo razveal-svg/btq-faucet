@@ -87,7 +87,14 @@ Keep `btqd` on localhost. Publish only the faucet, with TLS terminated by the pr
 ```
 proxy_set_header Host $host;
 proxy_set_header X-Real-IP $remote_addr;
+client_header_timeout 10s;
+client_body_timeout 10s;
+limit_conn faucet 20;
 ```
+
+`X-Real-IP` is used only when the faucet sees the proxy on a loopback address. A header from any other peer is ignored. IPv6 clients share one limit per /64.
+
+Cap how long a request may sit in the proxy, and cap simultaneous connections, so a slow client cannot hold the faucet open. If the node connection drops while a payment is in flight, that address stays on cooldown until the wait ends. Check the wallet before asking again.
 
 Without `FAUCET_TRUST_PROXY`, every miner is counted as the proxy and they share one connection limit.
 

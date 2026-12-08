@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -42,14 +43,18 @@ CREATE TABLE IF NOT EXISTS claims (
 );
 CREATE INDEX IF NOT EXISTS claims_address ON claims(address, created_at);
 CREATE INDEX IF NOT EXISTS claims_ip ON claims(ip_hash, created_at);
+CREATE INDEX IF NOT EXISTS claims_created ON claims(created_at);
 CREATE TABLE IF NOT EXISTS used_challenges (
     id TEXT PRIMARY KEY,
     used_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS used_challenges_used_at ON used_challenges(used_at);
 CREATE TABLE IF NOT EXISTS auth_failures (
     ip_hash TEXT NOT NULL,
     failed_at INTEGER NOT NULL
 );
+CREATE INDEX IF NOT EXISTS auth_failures_ip ON auth_failures(ip_hash, failed_at);
+CREATE INDEX IF NOT EXISTS auth_failures_failed_at ON auth_failures(failed_at);
 """
 TOKEN_RE = re.compile(r"^(\d{1,12})\.(\d{1,3})\.([0-9a-f]{32})\.([0-9a-f]{64})$")
 TXID_RE = re.compile(r"^[0-9a-fA-F]{64}$")
@@ -97,9 +102,10 @@ class ClaimError(Exception):
 
 
 class RpcProblem(Exception):
-    def __init__(self, reason: str):
+    def __init__(self, reason: str, indeterminate: bool = False):
         super().__init__(reason)
         self.reason = reason
+        self.indeterminate = indeterminate
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -151,6 +157,52 @@ def human_wait(seconds: int) -> str:
     return f"{minutes} minute" if minutes == 1 else f"{minutes} minutes"
 
 
+def client_network(raw: str) -> str:
+    """Bucket an address so one IPv6 customer cannot mint a new limit per host."""
+    text = raw.strip()
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    if "%" in text:
+        text = text.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return ""
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if isinstance(ip, ipaddress.IPv4Address):
+        return str(ip)
+    network = ipaddress.IPv6Network((ip, 64), strict=False)
+    return f"{network.network_address}/64"
+
+
+def _loopback(raw: str) -> bool:
+    text = raw.strip()
+    if text.startswith("[") and "]" in text:
+        text = text[1 : text.index("]")]
+    if "%" in text:
+        text = text.split("%", 1)[0]
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return bool(ip.is_loopback)
+
+
+def request_ip(peer: str, header: str | None, trust_proxy: bool) -> str:
+    """Use X-Real-IP only from a loopback proxy. Never return an empty key."""
+    peer_net = client_network(peer)
+    if trust_proxy and _loopback(peer) and header:
+        candidate = header.split(",")[0].strip()
+        if 0 < len(candidate) <= 64 and "\r" not in candidate and "\n" not in candidate:
+            forwarded = client_network(candidate)
+            if forwarded:
+                return forwarded
+    return peer_net or "unknown"
+
+
 def leading_zero_bits(digest: bytes) -> int:
     count = 0
     for byte in digest:
@@ -175,7 +227,10 @@ def load_env_file(path: Path) -> None:
             continue
         if key in os.environ:
             continue
-        os.environ[key] = value.strip().strip('"').strip("'")
+        cleaned = value.strip()
+        if len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in "\"'":
+            cleaned = cleaned[1:-1]
+        os.environ[key] = cleaned
 
 
 def _integer(env: dict[str, str], key: str, default: int, low: int, high: int) -> int:
@@ -195,7 +250,13 @@ def _amount(env: dict[str, str], key: str, default: str) -> Decimal:
         value = Decimal(raw)
     except InvalidOperation:
         raise SystemExit(f"{key} must be a coin amount.") from None
-    if value <= 0 or value != value.quantize(Decimal("0.00000001")):
+    if not value.is_finite():
+        raise SystemExit(f"{key} must be a coin amount.")
+    try:
+        snapped = value.quantize(Decimal("0.00000001"))
+    except InvalidOperation:
+        raise SystemExit(f"{key} must be a coin amount.") from None
+    if value <= 0 or value != snapped:
         raise SystemExit(f"{key} must be a positive amount with at most 8 decimals.")
     return value
 
@@ -296,7 +357,13 @@ def parse_amount(raw: str, default: Decimal, low: Decimal, high: Decimal) -> Dec
             value = Decimal(text)
         except InvalidOperation:
             raise ClaimError(400, "Amount must be a number of BTQ, such as 0.1.") from None
-    if value.is_nan() or not value.is_finite() or value != value.quantize(Decimal("0.00000001")):
+    if not value.is_finite():
+        raise ClaimError(400, "Amount must be a number of BTQ, such as 0.1.")
+    try:
+        snapped = value.quantize(Decimal("0.00000001"))
+    except InvalidOperation:
+        raise ClaimError(400, "Amount must be a number of BTQ, such as 0.1.") from None
+    if value != snapped:
         raise ClaimError(400, "Amount can use at most 8 decimal places.")
     if value < low or value > high:
         raise ClaimError(
@@ -315,13 +382,23 @@ class Rpc:
         if self.config.rpc_cookie:
             try:
                 text = Path(self.config.rpc_cookie).read_text(encoding="utf-8").strip()
-            except OSError:
+            except OSError as exc:
+                logging.warning("rpc cookie unreadable: %s", type(exc).__name__)
                 raise RpcProblem("offline") from None
             user, separator, password = text.partition(":")
             if not separator or not user or not password:
                 raise RpcProblem("auth")
             return user, password
         return self.config.rpc_user, self.config.rpc_password
+
+    def _transport_failed(self, method: str, exc: BaseException) -> None:
+        reason = getattr(exc, "reason", "")
+        if isinstance(reason, BaseException):
+            detail = type(reason).__name__
+        else:
+            detail = str(reason).replace("\r", " ").replace("\n", " ")[:120]
+        logging.warning("rpc %s transport failed: %s (%s)", method, type(exc).__name__, detail)
+        raise RpcProblem("offline", method == "sendtoaddress")
 
     def call(self, method: str, params: list, wallet: bool = False):
         if method not in RPC_METHODS:
@@ -340,16 +417,20 @@ class Rpc:
                 raw = response.read(1_000_000)
                 status = response.status
         except urllib.error.HTTPError as error:
-            raw = error.read(1_000_000)
+            try:
+                raw = error.read(1_000_000)
+            finally:
+                error.close()
             if error.code == 401:
                 raise RpcProblem("auth") from None
             status = error.code
-        except Exception:
-            raise RpcProblem("offline") from None
+        except Exception as exc:
+            self._transport_failed(method, exc)
         try:
             payload = json.loads(raw.decode("utf-8"), parse_float=Decimal)
         except (UnicodeDecodeError, json.JSONDecodeError):
-            raise RpcProblem("offline" if status != 200 else "rejected") from None
+            unknown = method == "sendtoaddress"
+            raise RpcProblem("offline" if status != 200 else "rejected", unknown) from None
         error = payload.get("error") if isinstance(payload, dict) else None
         if error:
             code = error.get("code") if isinstance(error, dict) else None
@@ -377,6 +458,10 @@ class Faucet:
         self.slots = threading.BoundedSemaphore(32)
         self._db_lock = threading.Lock()
         self._send_lock = threading.Lock()
+        self._last_prune = 0
+        self._status_lock = threading.Lock()
+        self._status_cache: dict | None = None
+        self._status_at = 0.0
         Path(config.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._db = sqlite3.connect(config.db_path, check_same_thread=False)
         self._db.execute("PRAGMA journal_mode=WAL")
@@ -401,9 +486,13 @@ class Faucet:
         return hmac.compare_digest(expected, actual)
 
     def _prune(self, now: int) -> None:
+        if now - self._last_prune < 300:
+            return
         self._db.execute("DELETE FROM used_challenges WHERE used_at < ?", (now - 86400,))
         self._db.execute("DELETE FROM auth_failures WHERE failed_at < ?", (now - 86400,))
         self._db.execute("DELETE FROM claims WHERE created_at < ?", (now - 30 * 86400,))
+        self._db.commit()
+        self._last_prune = now
 
     def _foreign_hrp(self, hrp: str) -> str:
         if hrp in ("qbtc", "dbtc"):
@@ -484,7 +573,7 @@ class Faucet:
         ).hexdigest()
         if not hmac.compare_digest(expected, signature):
             raise ClaimError(400, "The work check is not valid. Submit the form again.")
-        if not nonce.isdigit() or nonce == "" or len(nonce) > 12:
+        if not nonce.isascii() or not nonce.isdigit() or nonce == "" or len(nonce) > 12:
             raise ClaimError(400, "The work check is not valid. Submit the form again.")
         digest = hashlib.sha256(f"{token}:{nonce}".encode("utf-8")).digest()
         if leading_zero_bits(digest) < bits:
@@ -499,22 +588,33 @@ class Faucet:
 
     def _authorize(self, canonical: str, password: str, token: str, nonce: str, ip_hash: str) -> str:
         now = int(time.time())
+        if password and not self.config.password:
+            raise ClaimError(400, "This faucet does not use a shared password. Leave the password empty.")
         if self.config.password and password:
             with self._db_lock:
                 self._prune(now)
-                failures = self._db.execute(
-                    "SELECT COUNT(*) FROM auth_failures WHERE ip_hash = ? AND failed_at > ?",
-                    (ip_hash, now - 3600),
-                ).fetchone()[0]
-                if failures >= self.config.auth_fail_limit:
-                    raise ClaimError(429, "Too many password attempts from this connection. Try again in 1 hour.", 3600)
-                if not self._password_ok(password):
-                    self._db.execute(
-                        "INSERT INTO auth_failures (ip_hash, failed_at) VALUES (?, ?)",
-                        (ip_hash, now),
-                    )
-                    self._db.commit()
-                    raise ClaimError(401, "That faucet password was not accepted.")
+                try:
+                    failures = self._db.execute(
+                        "SELECT COUNT(*) FROM auth_failures WHERE ip_hash = ? AND failed_at > ?",
+                        (ip_hash, now - 3600),
+                    ).fetchone()[0]
+                    if failures >= self.config.auth_fail_limit:
+                        raise ClaimError(
+                            429,
+                            "Too many password attempts from this connection. Try again in 1 hour.",
+                            3600,
+                        )
+                    if not self._password_ok(password):
+                        self._db.execute(
+                            "INSERT INTO auth_failures (ip_hash, failed_at) VALUES (?, ?)",
+                            (ip_hash, now),
+                        )
+                        self._db.commit()
+                        raise ClaimError(401, "That faucet password was not accepted.")
+                except ClaimError:
+                    if self._db.in_transaction:
+                        self._db.rollback()
+                    raise
             return "password"
         if not token:
             raise ClaimError(400, "Submit the form in a browser, run claim.py, or pass the faucet password.")
@@ -609,11 +709,18 @@ class Faucet:
         amount = parse_amount(raw_amount, self.config.amount, self.config.minimum, self.config.maximum)
         ip_hash = hmac.new(self.config.secret, ip.encode("utf-8"), hashlib.sha256).hexdigest()
         mode = self._authorize(canonical, password, token, nonce, ip_hash)
-        with self._send_lock:
+        if not self._send_lock.acquire(timeout=5):
+            raise ClaimError(429, "The faucet is busy. Try again in a moment.", 2)
+        try:
             now = int(time.time())
             with self._db_lock:
                 self._prune(now)
-                self._enforce_limits(canonical, ip_hash, now, mode)
+                try:
+                    self._enforce_limits(canonical, ip_hash, now, mode)
+                except ClaimError:
+                    if self._db.in_transaction:
+                        self._db.rollback()
+                    raise
                 cursor = self._db.execute(
                     "INSERT INTO claims (address, ip_hash, amount, txid, created_at) VALUES (?, ?, ?, NULL, ?)",
                     (canonical, ip_hash, format_amount(amount), now),
@@ -623,9 +730,26 @@ class Faucet:
             try:
                 txid = self._pay(canonical, amount)
             except RpcProblem as problem:
+                if problem.indeterminate:
+                    logging.error(
+                        "payment outcome unknown row=%s address=%s amount=%s reason=%s",
+                        row_id,
+                        canonical,
+                        format_amount(amount),
+                        problem.reason,
+                    )
+                    self._invalidate_status()
+                    raise ClaimError(
+                        503,
+                        "The node did not confirm whether the coins were sent. "
+                        "This address is on hold until the cooldown ends. Check the wallet before requesting again.",
+                    ) from None
                 self._drop(row_id)
                 logging.warning("payment refused: %s", problem.reason)
-                raise ClaimError(STATUS_FOR.get(problem.reason, 502), REASONS.get(problem.reason, REASONS["rejected"])) from None
+                raise ClaimError(
+                    STATUS_FOR.get(problem.reason, 502),
+                    REASONS.get(problem.reason, REASONS["rejected"]),
+                ) from None
             except Exception:
                 self._drop(row_id)
                 logging.exception("payment failed")
@@ -633,10 +757,28 @@ class Faucet:
             with self._db_lock:
                 self._db.execute("UPDATE claims SET txid = ? WHERE id = ?", (txid, row_id))
                 self._db.commit()
+            self._invalidate_status()
+        finally:
+            self._send_lock.release()
         logging.info("sent %s to %s tx %s", format_amount(amount), canonical, txid)
         return {"txid": txid, "amount": format_amount(amount), "address": canonical}
 
+    def _invalidate_status(self) -> None:
+        with self._status_lock:
+            self._status_cache = None
+
     def status(self) -> dict:
+        now = time.monotonic()
+        with self._status_lock:
+            if self._status_cache is not None and now - self._status_at < 10:
+                return dict(self._status_cache)
+        payload = self._status_live()
+        with self._status_lock:
+            self._status_cache = dict(payload)
+            self._status_at = time.monotonic()
+        return payload
+
+    def _status_live(self) -> dict:
         payload = {
             "network": self.config.chain,
             "hrp": self.config.hrp,
@@ -646,6 +788,7 @@ class Faucet:
             "reserve": format_amount(self.config.reserve),
             "address_cooldown_seconds": self.config.address_cooldown,
             "pow_bits": self.config.pow_bits,
+            "password_enabled": bool(self.config.password),
             "online": False,
             "balance": None,
             "explorer": self.config.explorer,
@@ -713,10 +856,11 @@ class Handler(BaseHTTPRequestHandler):
         return "application/json" in ctype or "application/json" in accept
 
     def _send(self, status: int, content_type: str, body: bytes, extra: list[tuple[str, str]] | None = None) -> None:
+        outbound = b"" if getattr(self, "_head", False) else body
         try:
             self.send_response(status)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Content-Length", str(len(outbound)))
             self.send_header("Connection", "close")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
@@ -727,7 +871,8 @@ class Handler(BaseHTTPRequestHandler):
             for key, value in extra or []:
                 self.send_header(key, value)
             self.end_headers()
-            self.wfile.write(body)
+            if outbound:
+                self.wfile.write(outbound)
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -750,12 +895,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _client_ip(self) -> str:
         app = self._app()
-        if app.config.trust_proxy:
-            forwarded = self.headers.get("X-Real-IP", "").strip()
-            if forwarded and len(forwarded) <= 64 and "\r" not in forwarded and "\n" not in forwarded:
-                return forwarded.split(",")[0].strip()
-        host = self.client_address[0] if self.client_address else ""
-        return host or "unknown"
+        peer = self.client_address[0] if self.client_address else ""
+        return request_ip(peer, self.headers.get("X-Real-IP"), app.config.trust_proxy)
 
     def _origin_allowed(self) -> bool:
         origin = self.headers.get("Origin")
@@ -774,7 +915,7 @@ class Handler(BaseHTTPRequestHandler):
     def _guard(self) -> bool:
         app = self._app()
         if not app.slots.acquire(blocking=False):
-            self._plain(429, "The faucet is busy. Try again in a moment.", [("Retry-After", "2")])
+            self._fail(ClaimError(429, "The faucet is busy. Try again in a moment.", 2))
             self._holding = False
             return False
         self._holding = True
@@ -785,39 +926,69 @@ class Handler(BaseHTTPRequestHandler):
             APP.slots.release()
             self._holding = False
 
+    def _needs_slot(self, path: str) -> bool:
+        if path in ("/", "/app.css", "/app.js", "/health"):
+            return False
+        return path in ("/claim", "/api/claim", "/api/status", "/api/challenge")
+
+    def send_error(self, code, message=None, explain=None) -> None:
+        try:
+            self._fail(ClaimError(int(code), "The request was not accepted."))
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_HEAD(self) -> None:
+        self._head = True
+        self._dispatch()
+
     def do_GET(self) -> None:
+        self._head = False
+        self._dispatch()
+
+    def do_POST(self) -> None:
+        self._head = False
+        self._dispatch()
+
+    def _dispatch(self) -> None:
         self._holding = False
+        self._raw = b""
         try:
             if len(self.path) > 1024:
-                self._plain(414, "The request is too long.")
+                self._fail(ClaimError(414, "The request is too long."))
                 return
-            if not self._guard():
+            path = urlparse(self.path).path
+            if self.command == "POST" and path in ("/claim", "/api/claim"):
+                self._read_body()
+            if self._needs_slot(path) and not self._guard():
                 return
-            self._get()
+            if self.command == "POST":
+                self._post()
+            else:
+                self._get()
         except ClaimError as error:
             self._fail(error)
         except Exception:
-            logging.exception("get failed")
-            self._plain(500, "The faucet could not complete that request.")
+            logging.exception("request failed")
+            self._fail(ClaimError(500, "The faucet could not complete that request."))
         finally:
             self._release()
 
-    def do_POST(self) -> None:
-        self._holding = False
+    def _read_body(self) -> None:
+        raw_length = self.headers.get("Content-Length")
+        if raw_length is None or not raw_length.isascii() or not raw_length.isdigit():
+            raise ClaimError(400, "The request is missing its body.")
+        length = int(raw_length)
+        if length > 4096:
+            raise ClaimError(413, "The request is too long.")
+        self.connection.settimeout(5)
+        started = time.monotonic()
         try:
-            if len(self.path) > 1024:
-                self._plain(414, "The request is too long.")
-                return
-            if not self._guard():
-                return
-            self._post()
-        except ClaimError as error:
-            self._fail(error)
-        except Exception:
-            logging.exception("post failed")
-            self._plain(500, "The faucet could not complete that request.")
-        finally:
-            self._release()
+            raw = self.rfile.read(length)
+        except TimeoutError:
+            raise ClaimError(400, "The request body did not arrive in time.") from None
+        if len(raw) != length or time.monotonic() - started > 5:
+            raise ClaimError(400, "The request body did not arrive in time.")
+        self._raw = raw
 
     def _get(self) -> None:
         path = urlparse(self.path).path
@@ -837,28 +1008,23 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, app.status())
             return
         if path == "/api/challenge":
-            query = parse_qs(urlparse(self.path).query, keep_blank_values=True, max_num_fields=5)
+            try:
+                query = parse_qs(urlparse(self.path).query, keep_blank_values=True, max_num_fields=5)
+            except ValueError:
+                raise ClaimError(400, "The request has too many fields.") from None
             address = query.get("address", [""])[0]
             self._json(200, app.issue_challenge(address))
             return
-        self._plain(404, "Not found.")
+        self._fail(ClaimError(404, "Not found."))
 
     def _post(self) -> None:
         path = urlparse(self.path).path
         if path not in ("/claim", "/api/claim"):
-            self._plain(404, "Not found.")
+            self._fail(ClaimError(404, "Not found."))
             return
         if not self._origin_allowed():
             raise ClaimError(403, "Open the faucet page and submit the form from there.")
-        raw_length = self.headers.get("Content-Length")
-        if raw_length is None or not raw_length.isdigit():
-            raise ClaimError(400, "The request is missing its body.")
-        length = int(raw_length)
-        if length > 4096:
-            self._plain(413, "The request is too long.")
-            return
-        raw = self.rfile.read(length)
-        fields = self._fields(raw)
+        fields = self._fields(self._raw)
         result = self._app().claim(
             _text(fields.get("address"), 200),
             _text(fields.get("amount"), 32),
@@ -886,7 +1052,10 @@ class Handler(BaseHTTPRequestHandler):
             text = raw.decode("utf-8")
         except UnicodeDecodeError:
             raise ClaimError(400, "The request is not valid text.") from None
-        parsed = parse_qs(text, keep_blank_values=True, max_num_fields=12)
+        try:
+            parsed = parse_qs(text, keep_blank_values=True, max_num_fields=12)
+        except ValueError:
+            raise ClaimError(400, "The request has too many fields.") from None
         return {key: values[0] if values else "" for key, values in parsed.items()}
 
 
