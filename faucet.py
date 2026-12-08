@@ -487,11 +487,10 @@ class Faucet:
             self._db.close()
 
     def _password_ok(self, given: str) -> bool:
+        # The shared password stays in memory. Compare it directly so a fast hash is not a stored password digest.
         if not self.config.password:
             return False
-        expected = hmac.new(self.config.secret, self.config.password.encode("utf-8"), hashlib.sha256).digest()
-        actual = hmac.new(self.config.secret, given.encode("utf-8"), hashlib.sha256).digest()
-        return hmac.compare_digest(expected, actual)
+        return hmac.compare_digest(self.config.password.encode("utf-8"), given.encode("utf-8"))
 
     def _prune(self, now: int) -> None:
         if now - self._last_prune < 300:
